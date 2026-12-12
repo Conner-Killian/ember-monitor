@@ -59,7 +59,8 @@ public partial class OverlayWindow : Window
         Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
 
         // Re-assert topmost regularly: other topmost windows (e.g. the taskbar when clicked) can cover us.
-        _topmostTimer = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, (_, _) => BringToTop(), Dispatcher);
+        // Also re-send the whole picture, in case Windows dropped it (see RepaintAll).
+        _topmostTimer = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, (_, _) => KeepOnTop(), Dispatcher);
         _topmostTimer.Start();
 
         // Clicking the taskbar (or anything else) raises it above us within the topmost band. React
@@ -85,11 +86,13 @@ public partial class OverlayWindow : Window
     {
         int v = ++_settleVersion;
         Reposition();
+        RepaintAll();
         foreach (var ms in new[] { 500, 1500, 4000 })
         {
             await System.Threading.Tasks.Task.Delay(ms);
             if (v != _settleVersion || IsClosed) return;
             Reposition();
+            RepaintAll();
         }
     }
 
@@ -107,6 +110,31 @@ public partial class OverlayWindow : Window
             SetWindowPos(_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 
+    // Every second (the topmost timer). The full repaint runs every second while a fullscreen window
+    // (a game) is in front, where Windows drops the overlay's picture, and every 10 s otherwise.
+    private int _tick;
+    private void KeepOnTop()
+    {
+        BringToTop();
+        if (++_tick % 10 == 0 || FullscreenInFront()) RepaintAll();
+    }
+
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern IntPtr GetShellWindow();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr h, System.Text.StringBuilder sb, int n);
+
+    /// <summary>True when the window in front covers its whole display: borderless or exclusive fullscreen.</summary>
+    private bool FullscreenInFront()
+    {
+        var fg = GetForegroundWindow();
+        if (fg == IntPtr.Zero || fg == _hwnd || fg == GetShellWindow() || !GetWindowRect(fg, out var r)) return false;
+        var cls = new System.Text.StringBuilder(32);
+        GetClassName(fg, cls, cls.Capacity);
+        if (cls.ToString() is "WorkerW" or "Progman") return false; // the desktop
+        var b = Screen.FromHandle(fg).Bounds;
+        return r.L <= b.Left && r.T <= b.Top && r.R >= b.Right && r.B >= b.Bottom;
+    }
+
     private async void RaiseAfterForegroundChange()
     {
         // Raise now, and again shortly after in case the shell re-orders itself once more.
@@ -115,7 +143,29 @@ public partial class OverlayWindow : Window
         BringToTop();
         await System.Threading.Tasks.Task.Delay(150);
         BringToTop();
+        RepaintAll();
     }
+
+    // ------------------------------------------------------------------ full repaints
+    // For a see-through window WPF hands Windows only the parts that changed since the last frame.
+    // Windows can drop the window's picture, which happens around fullscreen games (switching to or
+    // from fullscreen, fullscreen optimisations, graphics resets). Everything that hasn't changed since
+    // then stays missing: see-through patches where labels or steady readings should be. Swapping the
+    // window's invisible background marks the whole window as changed, so WPF sends the full picture
+    // again. Done after focus or display changes, and regularly (see KeepOnTop).
+    private static readonly Brush ClearA = Frozen(Color.FromArgb(0, 0, 0, 0));
+    private static readonly Brush ClearB = Frozen(Color.FromArgb(0, 255, 255, 255));
+
+    private static Brush Frozen(Color c)
+    {
+        var b = new SolidColorBrush(c);
+        b.Freeze();
+        return b;
+    }
+
+    private void RepaintAll()
+    {
+        if (IsVisible) Background = ReferenceEquals(Background, ClearA) ? ClearB : ClearA;    }
 
     // ------------------------------------------------------------------ show / hide animation
     public bool IsHiding { get; private set; }
